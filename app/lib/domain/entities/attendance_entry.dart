@@ -2,14 +2,15 @@ import '../../core/utils/date_x.dart';
 import '../enums/attendance_status.dart';
 import '../enums/sync_enums.dart';
 import '../enums/team_category.dart';
+import 'sync_metadata.dart';
 
 /// Une ligne de présence : **un joueur** pour **une séance** d'une catégorie.
 ///
 /// Le couple ([sessionId], [playerId]) est unique : re-pointer la même séance
 /// met à jour la ligne existante (même `id`) au lieu de créer un doublon dans
 /// le Google Sheet.
-class AttendanceEntry {
-  const AttendanceEntry({
+class AttendanceEntry implements SyncAware {
+  AttendanceEntry({
     required this.id,
     required this.sessionId,
     required this.sessionDate,
@@ -23,9 +24,10 @@ class AttendanceEntry {
     required this.updatedAt,
     this.jerseyNumber,
     this.note,
-    this.syncState = SyncState.pending,
-    this.syncedAt,
-  });
+    SyncMeta? meta,
+    DateTime? syncedAt,
+  }) : meta = (meta ?? SyncMeta.pendingCreate(updatedAt))
+            .copyWith(serverUpdatedAt: syncedAt);
 
   /// UUID v4 — clé primaire locale **et** clé d'idempotence côté Sheet.
   final String id;
@@ -54,14 +56,33 @@ class AttendanceEntry {
   final String authorName;
 
   final String? note;
-  final SyncState syncState;
-  final DateTime? syncedAt;
+
+  /// Métadonnées de synchronisation (statut, horodatages UTC, tombstone).
+  @override
+  final SyncMeta meta;
+
+  /// Date de dernière écriture locale (compatibilité ascendante).
   final DateTime updatedAt;
+
+  /// Statut d'affichage dérivé des métadonnées.
+  SyncState get syncState => SyncState.fromStatus(meta.status);
+
+  /// Dernière confirmation serveur, `null` si jamais synchronisé.
+  DateTime? get syncedAt => meta.serverUpdatedAt;
+
+  /// Suppression logique (tombstone) : la ligne reste en base pour la synchro.
+  bool get isDeleted => meta.isDeleted;
+
+  @override
+  AttendanceEntry withMeta(SyncMeta meta) => copyWith(meta: meta);
 
   /// Clé logique d'une séance : `2026-11-05#U16`.
   String get sessionKey => '${sessionDate.ymd}#${category.code}';
 
-  bool get isSynced => syncState == SyncState.synced;
+  bool get isSynced => meta.isSynced && !meta.isDeleted;
+
+  /// Une écriture attend encore son envoi.
+  bool get hasPendingSync => meta.hasPendingWork;
 
   AttendanceEntry copyWith({
     String? id,
@@ -77,11 +98,10 @@ class AttendanceEntry {
     String? authorId,
     String? authorName,
     String? note,
-    SyncState? syncState,
-    DateTime? syncedAt,
-    bool clearSyncedAt = false,
+    SyncMeta? meta,
     DateTime? updatedAt,
   }) {
+    final updated = updatedAt ?? this.updatedAt;
     return AttendanceEntry(
       id: id ?? this.id,
       sessionId: sessionId ?? this.sessionId,
@@ -96,9 +116,8 @@ class AttendanceEntry {
       authorId: authorId ?? this.authorId,
       authorName: authorName ?? this.authorName,
       note: note ?? this.note,
-      syncState: syncState ?? this.syncState,
-      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
-      updatedAt: updatedAt ?? this.updatedAt,
+      updatedAt: updated,
+      meta: meta ?? this.meta,
     );
   }
 

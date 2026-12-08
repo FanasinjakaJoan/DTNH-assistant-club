@@ -4,7 +4,6 @@ import 'package:uuid/uuid.dart';
 import '../../core/utils/date_x.dart';
 import '../../di/providers.dart';
 import '../../domain/entities/financial_transaction.dart';
-import '../../domain/enums/sync_enums.dart';
 import '../../domain/enums/transaction_enums.dart';
 import '../settings/settings_controller.dart';
 
@@ -180,7 +179,6 @@ class TransactionFormController
       authorName: settings.authorName!,
       createdAt: now,
       updatedAt: now,
-      syncState: SyncState.pending,
     );
 
     try {

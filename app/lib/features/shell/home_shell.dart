@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/app_colors.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
 import '../../di/providers.dart';
 import '../attendance/attendance_screen.dart';
 import '../finance/finance_screen.dart';
@@ -60,7 +61,20 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
 
     return Scaffold(
-      body: IndexedStack(index: _index, children: _screens),
+      body: Column(
+        children: [
+          _SyncHealthStrip(
+            isOnline: runtime.isOnline,
+            linkUnreachable: runtime.isUnreachable,
+            pending: counters.outstanding,
+            conflicts: counters.conflicts,
+            onOpenSync: () => setState(() => _index = 3),
+          ),
+          Expanded(
+            child: IndexedStack(index: _index, children: _screens),
+          ),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (value) => setState(() => _index = value),
@@ -89,7 +103,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               child: Icon(
                 runtime.isSyncing
                     ? Icons.cloud_sync_rounded
-                    : Icons.cloud_queue_rounded,
+                    : runtime.isOnline
+                        ? Icons.cloud_queue_rounded
+                        : Icons.cloud_off_rounded,
               ),
             ),
             selectedIcon: Badge.count(
@@ -102,6 +118,47 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             label: 'Synchro',
           ),
         ],
+      ),
+    );
+  }
+}
+
+
+/// Bandeau d'état réseau discret, affiché **au-dessus des onglets**.
+///
+/// Il n'apparaît que lorsqu'il y a quelque chose à dire (hors-ligne, conflit) :
+/// en fonctionnement nominal, l'écran reste nu. C'est la traduction visuelle de
+/// « sauvegarde locale active, rien à faire ».
+class _SyncHealthStrip extends StatelessWidget {
+  const _SyncHealthStrip({
+    required this.isOnline,
+    required this.linkUnreachable,
+    required this.pending,
+    required this.conflicts,
+    required this.onOpenSync,
+  });
+
+  final bool isOnline;
+  final bool linkUnreachable;
+  final int pending;
+  final int conflicts;
+  final VoidCallback onOpenSync;
+
+  @override
+  Widget build(BuildContext context) {
+    final banner = SyncHealthBanner(
+      isOnline: isOnline,
+      linkUnreachable: linkUnreachable,
+      pendingCount: pending,
+      conflictCount: conflicts,
+      onSync: onOpenSync,
+    );
+    if (banner is SizedBox) return const SizedBox.shrink();
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+        child: banner,
       ),
     );
   }

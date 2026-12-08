@@ -1,7 +1,6 @@
 import 'package:uuid/uuid.dart';
 
 import '../../domain/entities/player.dart';
-import '../../domain/enums/sync_enums.dart';
 import '../../domain/enums/team_category.dart';
 import '../../domain/repositories/player_repository.dart';
 
@@ -82,7 +81,6 @@ class DemoSeed {
             jerseyNumber: entry.$2,
             createdAt: now,
             updatedAt: now,
-            syncState: SyncState.pending,
           ),
         );
       }
@@ -111,7 +109,6 @@ class DemoSeed {
         phone: phone?.trim(),
         createdAt: now,
         updatedAt: now,
-        syncState: SyncState.pending,
       ),
     );
   }

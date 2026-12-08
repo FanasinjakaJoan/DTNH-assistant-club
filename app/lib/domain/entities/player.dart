@@ -1,12 +1,13 @@
 import '../enums/sync_enums.dart';
 import '../enums/team_category.dart';
+import 'sync_metadata.dart';
 
 /// Fiche joueur du roster local (utilisée par l'écran de pointage).
 ///
 /// Le roster est géré hors-ligne : le staff peut ajouter un joueur au bord du
 /// terrain, il sera synchronisé vers l'onglet `Joueurs` à la prochaine connexion.
-class Player {
-  const Player({
+class Player implements SyncAware {
+  Player({
     required this.id,
     required this.fullName,
     required this.category,
@@ -16,9 +17,10 @@ class Player {
     this.jerseyNumber,
     this.phone,
     this.isActive = true,
-    this.syncState = SyncState.pending,
-    this.syncedAt,
-  });
+    SyncMeta? meta,
+    DateTime? syncedAt,
+  }) : meta = (meta ?? SyncMeta.pendingCreate(updatedAt))
+            .copyWith(serverUpdatedAt: syncedAt);
 
   final String id;
   final String fullName;
@@ -36,10 +38,29 @@ class Player {
   /// Un joueur inactif reste dans l'historique mais n'apparaît plus au pointage.
   final bool isActive;
 
+  /// Métadonnées de synchronisation (statut, horodatages UTC, tombstone).
+  @override
+  final SyncMeta meta;
+
   final DateTime createdAt;
+
+  /// Date de dernière écriture **locale** (compatibilité ascendante).
   final DateTime updatedAt;
-  final SyncState syncState;
-  final DateTime? syncedAt;
+
+  /// Statut d'affichage dérivé des métadonnées.
+  SyncState get syncState => SyncState.fromStatus(meta.status);
+
+  /// Dernière confirmation serveur, `null` si jamais synchronisé.
+  DateTime? get syncedAt => meta.serverUpdatedAt;
+
+  /// Suppression logique (tombstone) : la ligne reste en base pour la synchro.
+  bool get isDeleted => meta.isDeleted;
+
+  /// Une écriture attend encore son envoi.
+  bool get hasPendingSync => meta.hasPendingWork;
+
+  @override
+  Player withMeta(SyncMeta meta) => copyWith(meta: meta);
 
   /// Âge révolu au jour [on] (par défaut : maintenant), `null` sans date de
   /// naissance.
@@ -99,10 +120,9 @@ class Player {
     String? phone,
     bool? isActive,
     DateTime? updatedAt,
-    SyncState? syncState,
-    DateTime? syncedAt,
-    bool clearSyncedAt = false,
+    SyncMeta? meta,
   }) {
+    final updated = updatedAt ?? this.updatedAt;
     return Player(
       id: id,
       fullName: fullName ?? this.fullName,
@@ -113,9 +133,8 @@ class Player {
       phone: phone ?? this.phone,
       isActive: isActive ?? this.isActive,
       createdAt: createdAt,
-      updatedAt: updatedAt ?? this.updatedAt,
-      syncState: syncState ?? this.syncState,
-      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
+      updatedAt: updated,
+      meta: meta ?? this.meta,
     );
   }
 

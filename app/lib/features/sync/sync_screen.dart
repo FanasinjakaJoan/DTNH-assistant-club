@@ -6,6 +6,8 @@ import '../../core/theme/status_styles.dart';
 import '../../core/utils/date_x.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
+import '../../data/remote/sync_transport_models.dart';
 import '../../di/providers.dart';
 import '../../domain/entities/sync_queue_item.dart';
 import '../../domain/enums/sync_enums.dart';
@@ -24,8 +26,11 @@ class SyncScreen extends ConsumerWidget {
     final settings = ref.watch(settingsProvider);
     final items = ref.watch(syncQueueItemsProvider).valueOrNull ??
         const <SyncQueueItem>[];
-    final errors =
-        items.where((item) => item.status == SyncState.error).toList();
+    final errors = items
+        .where((item) => item.status == SyncState.error && !item.isConflict)
+        .toList();
+    final conflicts = ref.watch(conflictedItemsProvider);
+    final probe = runtime.lastProbe;
     final recent = items.reversed.take(25).toList();
 
     return Scaffold(
@@ -44,6 +49,26 @@ class SyncScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
         children: [
+          Row(
+            children: [
+              Expanded(
+                child: SyncStatusBadge(
+                  isOnline: runtime.isOnline,
+                  isSyncing: runtime.isSyncing,
+                  pendingCount: counters.outstanding,
+                  errorCount: counters.error,
+                  conflictCount: conflicts.length,
+                  compact: false,
+                  onTap: () => ref
+                      .read(syncControllerProvider.notifier)
+                      .recheckNetwork(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _ProbeChip(probe: probe, isOnline: runtime.isOnline),
+            ],
+          ),
+          const SizedBox(height: 10),
           _StatusCard(
             isOnline: runtime.isOnline,
             isSyncing: runtime.isSyncing,
@@ -115,6 +140,24 @@ class SyncScreen extends ConsumerWidget {
               ),
             ],
           ),
+          if (conflicts.isNotEmpty) ...[
+            const SectionHeader(
+              title: 'Conflits à arbitrer',
+              subtitle:
+                  'Une autre version de ces éléments existe sur le serveur. '
+                  'Choisissez celle à conserver.',
+            ),
+            for (final item in conflicts.take(5))
+              _ConflictTile(
+                item: item,
+                onKeepLocal: () => ref
+                    .read(syncControllerProvider.notifier)
+                    .keepLocalVersion(item),
+                onKeepRemote: () => ref
+                    .read(syncControllerProvider.notifier)
+                    .keepRemoteVersion(item),
+              ),
+          ],
           if (errors.isNotEmpty) ...[
             SectionHeader(
               title: 'À corriger (${errors.length})',
@@ -181,6 +224,31 @@ class SyncScreen extends ConsumerWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: OutlinedButton.icon(
+                  onPressed: settings.syncTarget.supportsPull
+                      ? () async {
+                          await ref
+                              .read(syncControllerProvider.notifier)
+                              .pullNow();
+                          if (!context.mounted) return;
+                          final error = ref.read(syncControllerProvider).lastPullError;
+                          showAppSnack(
+                            context,
+                            error ??
+                                'Delta serveur récupéré.',
+                            color: error == null ? null : AppColors.red,
+                            icon: error == null
+                                ? Icons.download_done_rounded
+                                : Icons.error_outline_rounded,
+                          );
+                        }
+                      : null,
+                  icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                  label: const Text('Recevoir'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
                   onPressed: counters.synced == 0
                       ? null
                       : () async {
@@ -232,7 +300,15 @@ class SyncScreen extends ConsumerWidget {
                   index: '4',
                   text:
                       'En cas d\'échec, l\'item passe en ERROR avec un message '
-                      'lisible et un compteur de tentatives.',
+                      'lisible, un compteur de tentatives et un réessai '
+                      'automatique à délai croissant (2 s, 4 s, 8 s…).',
+                ),
+                _HowItWorksLine(
+                  index: '5',
+                  text:
+                      'Avec la cible Supabase, seules les modifications '
+                      'récentes sont récupérées (delta) : une saisie locale non '
+                      'envoyée n\'est jamais écrasée.',
                 ),
               ],
             ),
@@ -471,9 +547,14 @@ class _QueueTile extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           StatusPill(
-            label: item.status.label,
-            color: visual.color,
-            background: visual.background,
+            label: item.isConflict
+                ? 'Conflit'
+                : item.syncStatus == SyncStatus.pendingDelete
+                    ? 'Suppression'
+                    : item.status.label,
+            color: item.isConflict ? AppColors.red : visual.color,
+            background:
+                item.isConflict ? AppColors.redSoft : visual.background,
           ),
           if (onRetry != null) ...[
             const SizedBox(width: 4),
@@ -543,5 +624,144 @@ class _HowItWorksLine extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+
+/// Pastille compacte du dernier test de joignabilité (latence).
+class _ProbeChip extends StatelessWidget {
+  const _ProbeChip({required this.probe, required this.isOnline});
+
+  final ServerPingResult? probe;
+  final bool isOnline;
+
+  @override
+  Widget build(BuildContext context) {
+    final latency = probe?.latency;
+    final label = !isOnline
+        ? '—'
+        : latency == null
+            ? 'réseau'
+            : '${latency.inMilliseconds} ms';
+    final color = !isOnline
+        ? AppColors.textMuted
+        : latency != null && latency.inMilliseconds < 1200
+            ? AppColors.green
+            : AppColors.amber;
+    return Tooltip(
+      message: probe?.message ??
+          (isOnline ? 'Serveur du club joignable' : 'Serveur injoignable'),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.network_ping, size: 13, color: color),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Élément en conflit : l'utilisateur choisit la version à conserver.
+class _ConflictTile extends StatelessWidget {
+  const _ConflictTile({
+    required this.item,
+    required this.onKeepLocal,
+    required this.onKeepRemote,
+  });
+
+  final SyncQueueItem item;
+  final VoidCallback onKeepLocal;
+  final VoidCallback onKeepRemote;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.redSoft.withOpacity(0.45),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.red.withOpacity(0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.merge_type_rounded,
+                  size: 18, color: AppColors.red),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '${item.entityType.sheetName} · ${_payloadLabel(item)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (item.conflictFields.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              'Champs en conflit : ${item.conflictFields.join(', ')}',
+              style: const TextStyle(
+                fontSize: 10.5,
+                color: AppColors.red,
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: onKeepRemote,
+                  icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                  label: const Text('Version serveur'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: onKeepLocal,
+                  icon: const Icon(Icons.phone_iphone_rounded, size: 16),
+                  label: const Text('Ma version'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  static String _payloadLabel(SyncQueueItem item) {
+    final payload = item.payload;
+    final name = payload['joueur'] ?? payload['nom'];
+    if (name != null) return '$name';
+    final amount = payload['montant'];
+    if (amount != null) return '$amount Ar';
+    return item.entityId.substring(0, 8);
   }
 }

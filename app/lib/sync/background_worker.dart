@@ -2,10 +2,12 @@ import 'package:flutter/widgets.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../data/local/dao/sync_queue_dao.dart';
+import '../data/local/dao/sync_state_dao.dart';
 import '../data/local/local_database.dart';
 import '../data/remote/apps_script_client.dart';
 import '../data/repositories/settings_repository_impl.dart';
 import '../data/repositories/sync_queue_repository_impl.dart';
+import 'pull_service.dart';
 import 'sync_engine.dart';
 
 /// Nom de tâche Workmanager (doit rester stable entre deux versions).
@@ -34,11 +36,23 @@ void syncCallbackDispatcher() {
 
       final queueRepository =
           SyncQueueRepositoryImpl(dao: SyncQueueDao(db));
+      final syncStateDao = SyncStateDao(db);
       final client = AppsScriptClient();
       final engine = SyncEngine(
         queue: queueRepository,
         client: client,
         settings: settingsRepository,
+        syncState: syncStateDao,
+        // Le worker d'arrière-plan applique aussi le delta descendant : c'est
+        // lui qui ramène les données saisies par un autre téléphone du staff
+        // quand l'application n'est pas ouverte.
+        pullService: PullService(
+          queue: queueRepository,
+          entities: SyncQueueDao(db),
+          state: syncStateDao,
+          client: client,
+          settings: settingsRepository,
+        ),
       );
 
       final report = await engine.drain(maxBatches: 5);

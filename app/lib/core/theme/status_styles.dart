@@ -79,6 +79,58 @@ StatusVisual visualForSync(SyncState state) {
   }
 }
 
+/// Habillage d'un statut **détaillé** persisté ([SyncStatus]).
+///
+/// Plus fin que [visualForSync] : une création en attente n'a pas le même sens
+/// qu'une suppression en attente ou qu'un conflit, et le staff doit pouvoir les
+/// distinguer d'un coup d'œil.
+StatusVisual visualForSyncStatus(SyncStatus status) {
+  switch (status) {
+    case SyncStatus.synced:
+      return const StatusVisual(
+        color: AppColors.green,
+        background: AppColors.greenSoft,
+        icon: Icons.cloud_done_rounded,
+        label: 'Synchronisé',
+      );
+    case SyncStatus.pendingCreate:
+      return const StatusVisual(
+        color: AppColors.amber,
+        background: AppColors.amberSoft,
+        icon: Icons.cloud_upload_outlined,
+        label: 'À créer',
+      );
+    case SyncStatus.pendingUpdate:
+      return const StatusVisual(
+        color: AppColors.orangeDark,
+        background: AppColors.orangeSoft,
+        icon: Icons.cloud_sync_outlined,
+        label: 'À modifier',
+      );
+    case SyncStatus.pendingDelete:
+      return const StatusVisual(
+        color: AppColors.red,
+        background: AppColors.redSoft,
+        icon: Icons.delete_outline_rounded,
+        label: 'À supprimer',
+      );
+    case SyncStatus.conflict:
+      return const StatusVisual(
+        color: AppColors.red,
+        background: AppColors.redSoft,
+        icon: Icons.merge_type_rounded,
+        label: 'Conflit',
+      );
+    case SyncStatus.localOnly:
+      return const StatusVisual(
+        color: AppColors.textMuted,
+        background: AppColors.surface,
+        icon: Icons.phone_iphone_rounded,
+        label: 'Local',
+      );
+  }
+}
+
 IconData iconForTransactionCategory(TransactionCategory category) {
   switch (category) {
     case TransactionCategory.ecolage:

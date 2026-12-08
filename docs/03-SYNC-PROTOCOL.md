@@ -359,12 +359,15 @@ curl -s -X POST "https://script.google.com/macros/s/<ID>/exec" \
 
 ## 10. Limites connues / évolutions
 
-1. **Pas de pull pour l'instant** : le Sheet n'est pas relu (le roster se saisit
-   dans l'app). Un `action: "pull"` est prévu en v1.2 pour importer les licences
-   saisies par le secrétariat.
-2. **Pas de résolution de conflits** : la dernière écriture gagne (upsert). C'est
-   acceptable pour un club où un seul staff pointe une séance donnée ; un champ
-   `updatedAt` est déjà transmis pour ajouter plus tard une règle « le plus récent
-   gagne » côté serveur.
+1. ~~**Pas de pull pour l'instant**~~ → **implémenté** côté Edge Function :
+   `action: "pull"` renvoie un delta paginé (RPC `dtnh_pull`, curseur
+   `(updated_at, id)`, tombstones inclus). Le webhook **Apps Script reste
+   push-only** : la cible Google Sheets n'est qu'une archive. Voir
+   [`06-OFFLINE-FIRST.md`](06-OFFLINE-FIRST.md) §5.2.
+2. ~~**Pas de résolution de conflits**~~ → **implémentée** côté client :
+   Last-Write-Wins sur horodatages **UTC** (posés par un trigger serveur quand
+   la cible est Supabase), avec fusion au niveau des champs quand les deux
+   côtés ont modifié des champs différents, et arbitrage explicite de
+   l'utilisateur sinon. Voir §5.3 du même document.
 3. **Taille de lot 80** : au-delà, découper. Apps Script supporte ~6 min
    d'exécution, très au-delà d'un lot de 80 lignes.

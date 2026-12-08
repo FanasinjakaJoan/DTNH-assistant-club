@@ -6,6 +6,7 @@ import '../../core/utils/date_x.dart';
 import '../../core/utils/money.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
 import '../../di/providers.dart';
 import '../../domain/enums/transaction_enums.dart';
 import '../settings/settings_screen.dart';
@@ -42,9 +43,10 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
       appBar: AppBar(
         title: const Text('Finances'),
         actions: [
-          SyncStatusChip(
-            pendingCount: counters.pending,
+          SyncStatusBadge(
+            pendingCount: counters.outstanding,
             errorCount: counters.error,
+            conflictCount: counters.conflicts,
             isOnline: syncState.isOnline,
             isSyncing: syncState.isSyncing,
             onTap: () => _openTransactions(context),

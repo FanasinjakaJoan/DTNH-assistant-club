@@ -682,7 +682,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
     );
     if (confirmed != true) return;
-    await ref.read(localDatabaseProvider).clearAll();
+    // Les données métier disparaissent, mais l'appareil reste configuré
+    // (cible de synchronisation, auteur, session) : réinitialiser ne doit pas
+    // casser la synchronisation.
+    await ref.read(localDatabaseProvider).clearData();
     if (!mounted) return;
     ref.read(settingsProvider.notifier).reload();
     showAppSnack(

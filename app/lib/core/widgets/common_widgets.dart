@@ -16,6 +16,18 @@ class StatusPill extends StatelessWidget {
     this.compact = false,
   });
 
+  /// Pastille d'un statut **détaillé** (`pending_create`, `conflict`…).
+  factory StatusPill.syncStatus(SyncStatus status, {bool compact = true}) {
+    final visual = visualForSyncStatus(status);
+    return StatusPill(
+      label: visual.label,
+      color: visual.color,
+      background: visual.background,
+      icon: visual.icon,
+      compact: compact,
+    );
+  }
+
   factory StatusPill.sync(SyncState state, {bool compact = true}) {
     final visual = visualForSync(state);
     return StatusPill(
@@ -247,84 +259,6 @@ class InfoBanner extends StatelessWidget {
               ),
             ),
         ],
-      ),
-    );
-  }
-}
-
-/// Indicateur compact de l'état de synchronisation (AppBar).
-class SyncStatusChip extends StatelessWidget {
-  const SyncStatusChip({
-    super.key,
-    required this.pendingCount,
-    required this.errorCount,
-    required this.isOnline,
-    required this.isSyncing,
-    this.onTap,
-  });
-
-  final int pendingCount;
-  final int errorCount;
-  final bool isOnline;
-  final bool isSyncing;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    Color color;
-    IconData icon;
-    String label;
-
-    if (isSyncing) {
-      color = AppColors.blue;
-      icon = Icons.sync_rounded;
-      label = 'Sync…';
-    } else if (!isOnline) {
-      color = AppColors.amber;
-      icon = Icons.cloud_off_rounded;
-      label = 'Hors-ligne';
-    } else if (errorCount > 0) {
-      color = AppColors.red;
-      icon = Icons.error_outline_rounded;
-      label = '$errorCount err.';
-    } else if (pendingCount > 0) {
-      color = AppColors.orangeDark;
-      icon = Icons.cloud_upload_outlined;
-      label = '$pendingCount';
-    } else {
-      color = AppColors.green;
-      icon = Icons.cloud_done_rounded;
-      label = 'À jour';
-    }
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: color.withOpacity(0.10),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: color.withOpacity(0.25)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 15, color: color),
-              const SizedBox(width: 5),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  color: color,
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

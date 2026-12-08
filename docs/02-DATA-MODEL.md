@@ -1,5 +1,18 @@
 # Modèles de données — DTNH Assistant Club
 
+> ⚠️ **Évolution du modèle de synchronisation.**
+> Ce document décrit la génération *initiale* de la persistance (enum
+> `SyncState`, un seul champ `syncState`/`syncedAt` par entité). Depuis le
+> socle hors-ligne, chaque entité synchronisable porte un objet `SyncMeta`
+> (`status`, `localUpdatedAt` UTC, `serverUpdatedAt` UTC, `isDeleted`,
+> `revision`, `conflictFields`) et `syncState` n'est plus qu'une **projection
+> dérivée** conservée pour la compatibilité de l'interface.
+>
+> La référence à jour est **[`06-OFFLINE-FIRST.md`](06-OFFLINE-FIRST.md)** :
+> schéma local, outbox `sync_queue`, schéma serveur (`revision`, `deleted_at`,
+> `origin_id`), moteur de synchronisation et politique de conflits.
+> Les fixtures de colonnes ci-dessous restent exactes pour les champs métier.
+
 Deux perspectives complémentaires :
 
 1. **Persisté (Hive)** : ce qui existe réellement sur le téléphone.
@@ -163,7 +176,7 @@ isActive, createdAt, updatedAt, syncState, syncedAt(nullable)
 | `authorId` | `String` | ✅ | Auteur du pointage (traçabilité) |
 | `authorName` | `String` | ✅ | Nom affiché dans la colonne `Auteur` |
 | `note` | `String?` | — | Motif libre (blessure, convocation…) |
-| `syncState` | `SyncState` | ✅ | Copie dénormalisée pour l'UI |
+| `syncState` | `SyncState` | ✅ | ⚠️ **Dérivé de `meta.status`** — ne plus écrire directement |
 | `syncedAt` | `DateTime?` | — | Horodatage serveur du dernier envoi réussi |
 | `updatedAt` | `DateTime` | ✅ | Dernière modification locale |
 

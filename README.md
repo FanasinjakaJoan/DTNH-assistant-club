@@ -106,7 +106,7 @@ Au premier lancement :
    saisir. Pour utiliser Google Sheets à la place, suivre la section suivante.
 
 ```bash
-flutter test          # 4 fichiers de tests (unitaires, intégration Hive, sync)
+flutter test          # tests unitaires, intégration Hive, scénarios hors-ligne
 flutter analyze       # lints stricts (strict-casts, strict-raw-types)
 ```
 
@@ -331,11 +331,18 @@ Détails (machine à états, codes HTTP, cas limites, `curl` de test) :
 | `app/test/domain/aggregates_test.dart` | Taux de présence, soldes, enums tolérants |
 | `app/test/data/local_repository_test.dart` | Hive réel : idempotence, coalescence, tombstones, stats |
 | `app/test/sync/sync_engine_test.dart` | Lots, succès partiel, panne réseau, retry |
+| `app/test/sync/offline_first_scenarios_test.dart` | **Bout en bout hors-ligne** : création/modification/suppression sans réseau, micro-coupure en plein envoi, rejeu idempotent, backoff, delta pull, tombstones, pull vs saisie locale |
+| `app/test/sync/sync_scheduler_test.dart` | Déclencheurs : démarrage, retour en ligne, reprise d'app |
+| `app/test/domain/conflict_policy_test.dart` | Résolution de conflits LWW UTC, fusion par champ, suppressions |
+| `app/test/data/auth_session_store_test.dart` | Session persistante (survit au redémarrage **et** à la remise à zéro) |
+| `app/test/core/sync_status_widgets_test.dart` | Libellés du badge global et priorité des états |
+| `supabase/functions/dtnh-sync/index_test.ts` | Edge Function : mapping, config club, pull (curseur, tombstones), idempotence |
 | `apps-script/test/webhook_test.mjs` | Webhook **exécuté pour de vrai** hors Google (Sheet simulé) : idempotence, `delete`, quotas, journal |
 
 ```bash
-cd app && flutter test                  # app Flutter (Dart)
-node apps-script/test/webhook_test.mjs  # backend Apps Script (Node, 0 dépendance)
+cd app && flutter test                          # app Flutter (Dart)
+deno test supabase/functions/dtnh-sync/         # Edge Function (Deno)
+node apps-script/test/webhook_test.mjs          # backend Apps Script (Node, 0 dépendance)
 ```
 
 Le second script est volontairement sans dépendance : il charge `Code.gs` dans

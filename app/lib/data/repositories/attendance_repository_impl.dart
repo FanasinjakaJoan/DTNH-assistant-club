@@ -5,6 +5,7 @@ import '../../core/utils/date_x.dart';
 import '../../domain/entities/attendance_entry.dart';
 import '../../domain/entities/attendance_stats.dart';
 import '../../domain/entities/player.dart';
+import '../../domain/entities/sync_metadata.dart';
 import '../../domain/enums/attendance_status.dart';
 import '../../domain/enums/sync_enums.dart';
 import '../../domain/enums/team_category.dart';
@@ -12,23 +13,29 @@ import '../../domain/repositories/attendance_repository.dart';
 import '../../domain/repositories/sync_queue_repository.dart';
 import '../local/dao/attendance_dao.dart';
 import '../remote/sync_payloads.dart';
+import 'offline_repository.dart';
 
 /// Implémentation locale des présences : écriture Hive + mise en file.
 ///
 /// Invariant : **une écriture métier n'est jamais perdue**. L'entité est
 /// persistée puis mise en file ; si la mise en file échoue, l'entité reste en
 /// `pending` et sera reprise par le prochain passage du moteur.
-class AttendanceRepositoryImpl implements AttendanceRepository {
+class AttendanceRepositoryImpl with OfflineMutationSupport
+    implements AttendanceRepository {
   AttendanceRepositoryImpl({
     required AttendanceDao dao,
     required SyncQueueRepository queue,
     Uuid uuid = const Uuid(),
   })  : _dao = dao,
-        _queue = queue,
+        queue = queue,
         _uuid = uuid;
 
   final AttendanceDao _dao;
-  final SyncQueueRepository _queue;
+
+  @override
+  @override
+  final SyncQueueRepository queue;
+
   final Uuid _uuid;
 
   @override
@@ -56,12 +63,15 @@ class AttendanceRepositoryImpl implements AttendanceRepository {
     final now = DateTime.now();
 
     final entries = <AttendanceEntry>[];
+    final pushStatus = <String, SyncStatus>{};
     for (final player in players) {
       final status = statuses[player.id];
       if (status == null) continue;
       final current = existing.firstWhereOrNull(
         (entry) => entry.playerId == player.id,
       );
+      final entryStatus =
+          current == null ? SyncStatus.pendingCreate : SyncStatus.pendingUpdate;
       entries.add(
         AttendanceEntry(
           id: current?.id ?? _uuid.v4(),
@@ -75,27 +85,47 @@ class AttendanceRepositoryImpl implements AttendanceRepository {
           status: status,
           authorId: authorId,
           authorName: authorName,
-          syncState: SyncState.pending,
           updatedAt: now,
+          meta: (current?.meta ?? SyncMeta.localOnly(now)).markDirty(
+            status: entryStatus,
+            at: now,
+          ),
         ),
       );
+      pushStatus[entries.last.id] = entryStatus;
     }
 
-    // Joueurs décochés lors d'une reprise : on supprime la ligne locale.
+    // Joueurs décochés lors d'une reprise : le pointage est **supprimé**.
+    // Un tombstone part vers le serveur (une ligne de présence erronée ne doit
+    // pas survivre à une correction), sauf si la ligne n'a jamais été envoyée :
+    // dans ce cas la création est simplement annulée.
     final pointedIds = entries.map((e) => e.playerId).toSet();
     final stale = existing
         .where((entry) => !pointedIds.contains(entry.playerId))
-        .map((entry) => entry.id)
         .toList();
 
-    if (stale.isNotEmpty) await _dao.deleteByIds(stale);
+    for (final entry in stale) {
+      await queue.enqueue(
+        mutationFor(
+          entityType: SyncEntityType.attendance,
+          entityId: entry.id,
+          payload: SyncPayloads.tombstone(entry.id),
+          status: SyncStatus.pendingDelete,
+        ),
+      );
+      await _dao.deleteByIds(<String>[entry.id]);
+    }
+
     await _dao.putAll(entries);
 
     for (final entry in entries) {
-      await _queue.enqueue(
-        entityType: SyncEntityType.attendance,
-        entityId: entry.id,
-        payload: SyncPayloads.attendance(entry),
+      await queue.enqueue(
+        mutationFor(
+          entityType: SyncEntityType.attendance,
+          entityId: entry.id,
+          payload: SyncPayloads.attendance(entry),
+          status: pushStatus[entry.id] ?? SyncStatus.pendingCreate,
+        ),
       );
     }
   }

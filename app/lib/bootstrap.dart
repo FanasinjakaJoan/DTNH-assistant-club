@@ -4,8 +4,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'app.dart';
 import 'core/config/app_config.dart';
+import 'data/local/auth_session_store_impl.dart';
 import 'data/local/local_database.dart';
 import 'di/providers.dart';
+import 'features/auth/auth_controller.dart';
 import 'sync/background_worker.dart';
 
 /// Démarrage : ouvre la base locale **avant** le premier frame.
@@ -49,8 +51,12 @@ Future<void> bootstrap() async {
       ProviderScope(
         overrides: [
           localDatabaseProvider.overrideWithValue(database),
+          // Session persistée : permet de rester « connecté » après un
+          // redémarrage hors-ligne et de rafraîchir le jeton au retour réseau.
+          sessionStoreProvider
+              .overrideWithValue(HiveAuthSessionStore(database.settingsBox)),
         ],
-        child: const DtnhApp(),
+        child: const SessionScope(child: DtnhApp()),
       ),
     );
   } catch (error) {

@@ -54,3 +54,12 @@ DateTime? readNullableDate(BinaryReader reader) => reader.readBool()
 /// faire planter l'application (données d'une version antérieure).
 T enumAt<T>(List<T> values, int index, T fallback) =>
     index >= 0 && index < values.length ? values[index] : fallback;
+
+/// Interfaces minimales de `BinaryReader` / `BinaryWriter` (Hive).
+///
+/// Le codec des métadonnées (`sync_metadata_codec.dart`) est écrit contre ces
+/// contrats plutôt que contre les classes concrètes de Hive : il devient
+/// testable avec n'importe quel tampon binaire, sans importer les internals du
+/// package dans le domaine.
+typedef BinaryReaderContract = BinaryReader;
+typedef BinaryWriterContract = BinaryWriter;

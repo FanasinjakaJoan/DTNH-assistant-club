@@ -1,10 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/errors/app_exception.dart';
 import '../../di/providers.dart';
+import '../../domain/entities/sync_metadata.dart';
 import '../../domain/entities/sync_queue_item.dart';
 import '../../domain/enums/sync_enums.dart';
+import '../../domain/sync/auth_session_store.dart';
+import '../../data/remote/sync_transport_models.dart';
+import '../../sync/connectivity_monitor.dart';
 import '../../sync/sync_engine.dart';
 import '../../sync/sync_scheduler.dart';
 import '../auth/auth_controller.dart';
@@ -17,12 +23,29 @@ class SyncRuntimeState {
     this.isSyncing = false,
     this.lastReport,
     this.lastError,
+    this.linkStatus = LinkStatus.interfaceOnly,
+    this.lastProbe,
+    this.lastPullError,
   });
 
+  /// Le serveur du club est-il réellement joignable (pas seulement le Wi-Fi) ?
   final bool isOnline;
   final bool isSyncing;
   final SyncReport? lastReport;
   final String? lastError;
+
+  /// Diagnostic réseau complet (hors-ligne, portail captif, en ligne).
+  final LinkStatus linkStatus;
+
+  /// Dernier test de vie (latence, identité, heure serveur).
+  final ServerPingResult? lastProbe;
+
+  final String? lastPullError;
+
+  bool get isOffline => linkStatus == LinkStatus.offline;
+
+  /// Interface présente mais serveur muet.
+  bool get isUnreachable => linkStatus == LinkStatus.unreachable;
 
   SyncRuntimeState copyWith({
     bool? isOnline,
@@ -30,12 +53,20 @@ class SyncRuntimeState {
     SyncReport? lastReport,
     String? lastError,
     bool clearError = false,
+    LinkStatus? linkStatus,
+    ServerPingResult? lastProbe,
+    String? lastPullError,
+    bool clearPullError = false,
   }) {
     return SyncRuntimeState(
       isOnline: isOnline ?? this.isOnline,
       isSyncing: isSyncing ?? this.isSyncing,
       lastReport: lastReport ?? this.lastReport,
       lastError: clearError ? null : (lastError ?? this.lastError),
+      linkStatus: linkStatus ?? this.linkStatus,
+      lastProbe: lastProbe ?? this.lastProbe,
+      lastPullError:
+          clearPullError ? null : (lastPullError ?? this.lastPullError),
     );
   }
 }
@@ -43,7 +74,8 @@ class SyncRuntimeState {
 final syncControllerProvider =
     NotifierProvider<SyncController, SyncRuntimeState>(SyncController.new);
 
-/// Orchestrateur côté UI : écoute le réseau, déclenche les envois, expose l'état.
+/// Orchestrateur côté UI : écoute le réseau réel, déclenche les envois, expose
+/// l'état (badge global, compteurs, conflits).
 class SyncController extends Notifier<SyncRuntimeState>
     with WidgetsBindingObserver {
   SyncScheduler? _scheduler;
@@ -54,7 +86,10 @@ class SyncController extends Notifier<SyncRuntimeState>
     ref.onDispose(() {
       _disposed = true;
       WidgetsBinding.instance.removeObserver(this);
-      _scheduler?.dispose();
+      // `SyncScheduler.dispose()` est asynchrone (il annule des minuteurs et
+      // ferme des flux). On ne l'attend pas ici : le provider est déjà retiré,
+      // et attendre dans un callback `onDispose` bloque le conteneur Riverpod.
+      unawaited(_scheduler?.dispose() ?? Future<void>.value());
     });
 
     final scheduler = SyncScheduler(
@@ -62,12 +97,27 @@ class SyncController extends Notifier<SyncRuntimeState>
       settings: ref.watch(settingsRepositoryProvider),
       // Chaque écriture en file déclenche un envoi automatique.
       queueChanges: ref.watch(syncQueueRepositoryProvider).watchCounters(),
+      // Moniteur partagé : une seule sonde réseau pour toute l'application.
+      monitor: ref.watch(connectivityMonitorProvider),
+      sessionStore: ref.watch(sessionStoreProvider),
+      refreshSession: _refreshSession,
     );
 
     scheduler
       ..onConnectivityChanged = (online) {
         if (_disposed) return;
-        state = state.copyWith(isOnline: online);
+        state = state.copyWith(
+          isOnline: online,
+          linkStatus: scheduler.linkStatus,
+        );
+      }
+      ..onLinkStatusChanged = (status) {
+        if (_disposed) return;
+        state = state.copyWith(
+          linkStatus: status,
+          isOnline: status == LinkStatus.online,
+          lastProbe: scheduler.monitor.lastProbe,
+        );
       }
       ..onSyncingChanged = (syncing) {
         if (_disposed) return;
@@ -79,7 +129,9 @@ class SyncController extends Notifier<SyncRuntimeState>
           isSyncing: false,
           lastReport: report,
           lastError: report.error,
+          lastPullError: report.pulledAt == null ? report.error : null,
           clearError: report.error == null,
+          clearPullError: report.pulledAt != null,
         );
         ref.read(settingsProvider.notifier).reload();
       }
@@ -98,7 +150,7 @@ class SyncController extends Notifier<SyncRuntimeState>
 
     // Configuration du club : dès qu'une session Google existe (ou est
     // rétablie au rechargement d'une page web), l'URL et le secret de la cible
-    // Sheets sont récupérés automatiquement. Aucune saisie n'est demandée.
+    // Sheets sont récupérés automatiquement.
     ref.listen<AuthState>(authControllerProvider, (previous, next) {
       if (next.isSignedIn && previous?.user?.id != next.user?.id) {
         _scheduleConfigRefresh();
@@ -108,23 +160,38 @@ class SyncController extends Notifier<SyncRuntimeState>
     return const SyncRuntimeState();
   }
 
+  /// Rafraîchit le jeton de session expiré (appelé par le planificateur juste
+  /// avant de vider la file).
+  Future<AuthSessionSnapshot?> _refreshSession(
+    AuthSessionSnapshot snapshot,
+  ) async {
+    try {
+      final service = ref.read(authServiceProvider);
+      final token = await service.sessionAccessToken();
+      if (token == null) return null;
+      return snapshot.copyWith(
+        accessToken: token,
+        accessTokenExpiresAt: service.sessionExpiresAt(),
+        cachedAt: DateTime.now().toUtc(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Programme une récupération de configuration hors du cycle de `build`.
-  ///
-  /// Indispensable avec `fireImmediately` : sans ce report, la récupération
-  /// écrirait dans `settingsProvider` pendant que Riverpod construit encore
-  /// l'état initial.
   void _scheduleConfigRefresh({bool force = false}) {
     Future<void>.microtask(() => _refreshClubConfig(force: force));
   }
 
-  /// Récupère (ou rafraîchit) la configuration du club sans bloquer l'UI.
   Future<void> _refreshClubConfig({bool force = false}) async {
     try {
-      final settings = ref.read(settingsProvider.notifier);
-      final outcome = await settings.loadFromServer(force: force);
+      // `loadFromServer` recharge l'état après succès : l'UI voit la nouvelle
+      // cible sans redémarrage.
+      final outcome = await ref
+          .read(settingsProvider.notifier)
+          .loadFromServer(force: force);
       if (_disposed) return;
-      // Une configuration récupérée peut débloquer des items en attente :
-      // on relance un passage plutôt que d'attendre le filet périodique.
       if (outcome == ClubConfigOutcome.applied ||
           outcome == ClubConfigOutcome.appliedWithoutSheets) {
         final counters = await ref.read(syncQueueRepositoryProvider).counters();
@@ -137,13 +204,11 @@ class SyncController extends Notifier<SyncRuntimeState>
     }
   }
 
-  /// Reprise au premier plan : les minuteurs ont pu être suspendus par le
-  /// système pendant la veille, on relance donc un passage.
+  /// Reprise au premier plan : les minuteurs ont pu être suspendus pendant la
+  /// veille, on reteste le serveur et on relance un passage.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // Une configuration jamais reçue (premier lancement hors-ligne) est
-      // retentée ici : c'est le moment où le réseau est le plus probable.
       if (!ref.read(settingsProvider).isClubConfigFetched) {
         _scheduleConfigRefresh();
       }
@@ -151,13 +216,11 @@ class SyncController extends Notifier<SyncRuntimeState>
     }
   }
 
-  /// Recharge la configuration du club (bouton « Actualiser » des réglages).
-  Future<ClubConfigOutcome> refreshClubConfig() async {
-    final outcome =
-        await ref.read(settingsProvider.notifier).loadFromServer(force: true);
-    ref.read(settingsProvider.notifier).reload();
-    return outcome;
-  }
+  /// Recharge la configuration du club (bouton « Actualiser » de l'écran).
+  ///
+  /// `loadFromServer` fait déjà le `reload()` : inutile de le doubler.
+  Future<ClubConfigOutcome> refreshClubConfig() =>
+      ref.read(settingsProvider.notifier).loadFromServer(force: true);
 
   /// Synchronisation manuelle (bouton « Synchroniser maintenant »).
   Future<SyncReport?> syncNow() async {
@@ -172,6 +235,7 @@ class SyncController extends Notifier<SyncRuntimeState>
         lastReport: report,
         lastError: report.error,
         clearError: report.error == null,
+        lastProbe: scheduler.monitor.lastProbe,
       );
       ref.read(settingsProvider.notifier).reload();
       return report;
@@ -186,12 +250,54 @@ class SyncController extends Notifier<SyncRuntimeState>
     }
   }
 
+  /// Force un test de joignabilité (bouton « Tester »).
+  Future<bool> recheckNetwork() async {
+    final scheduler = _scheduler;
+    if (scheduler == null) return false;
+    final online = await scheduler.checkOnline();
+    if (_disposed) return online;
+    state = state.copyWith(
+      isOnline: online,
+      linkStatus: scheduler.linkStatus,
+      lastProbe: scheduler.monitor.lastProbe,
+    );
+    return online;
+  }
+
+  /// Déclenche la phase descendante uniquement (delta).
+  Future<void> pullNow() async {
+    final pull = ref.read(pullServiceProvider);
+    state = state.copyWith(isSyncing: true, clearPullError: true);
+    final report = await pull.pull();
+    if (_disposed) return;
+    state = state.copyWith(
+      isSyncing: false,
+      isOnline: state.isOnline,
+      lastPullError: report.error,
+      clearPullError: report.error == null,
+    );
+  }
+
+  /// Arbitrage de conflit : **conserver la version serveur** (abandon du local).
+  Future<void> keepRemoteVersion(SyncQueueItem item) async {
+    await ref.read(syncQueueRepositoryProvider).discard(item.id);
+    final pull = ref.read(pullServiceProvider);
+    final report = await pull.pull(full: true);
+    if (_disposed) return;
+    state = state.copyWith(
+      lastPullError: report.error,
+      clearPullError: report.error == null,
+    );
+  }
+
+  /// Arbitrage de conflit : **conserver la version locale** (elle repartira).
+  Future<void> keepLocalVersion(SyncQueueItem item) async {
+    await ref.read(syncQueueRepositoryProvider).resetForRetry(item.id);
+    await syncNow();
+  }
+
   /// Teste le webhook depuis les réglages ; renvoie le message serveur.
   Future<String> testConnection() async {
-    // Si aucune URL n'est encore connue (appareil neuf, membre simplement
-    // connecté), on tente d'abord de récupérer la configuration du club : sans
-    // cela le test échouerait sur « URL invalide » alors que la connexion
-    // Google suffit à tout configurer.
     if (!ref.read(settingsProvider).hasSyncTarget) {
       await _refreshClubConfig(force: true);
       if (!ref.read(settingsProvider).hasSyncTarget) {
@@ -216,7 +322,7 @@ class SyncController extends Notifier<SyncRuntimeState>
     final items =
         ref.read(syncQueueItemsProvider).valueOrNull ?? const <SyncQueueItem>[];
     for (final item in items) {
-      if (item.status == SyncState.error) {
+      if (item.status == SyncState.error && !item.isConflict) {
         await ref.read(syncQueueRepositoryProvider).resetForRetry(item.id);
       }
     }
@@ -226,6 +332,10 @@ class SyncController extends Notifier<SyncRuntimeState>
   /// Nettoie l'historique des envois réussis (garde la file légère).
   Future<void> clearHistory() =>
       ref.read(syncQueueRepositoryProvider).clearSynced();
+
+  /// Répartition des statuts persistés des entités (badgets de l'interface).
+  Map<SyncStatus, int> get statusBreakdown =>
+      ref.read(syncStatusBreakdownProvider);
 }
 
 String _messageOf(Object error) {

@@ -59,6 +59,12 @@ class AuthTokenSource {
     return token;
   }
 
+  /// `true` si le jeton de [session] expire dans moins de [refreshMargin].
+  ///
+  /// Public pour que la persistance de session (`AuthService`) applique
+  /// exactement la même règle de rafraîchissement anticipé que le transport.
+  bool isNearExpiry(Session session) => _isNearExpiry(session);
+
   bool _isNearExpiry(Session session) {
     final expiresAt = session.expiresAt;
     if (expiresAt == null) return false;

@@ -135,8 +135,11 @@ void main() {
       expect(player.jerseyNumber, 9);
       expect(player.phone, isNull);
       expect(player.isActive, isTrue);
+      // L'ancien `syncState`/`syncedAt` alimente les métadonnées complètes.
+      expect(player.meta.status, SyncStatus.synced);
       expect(player.syncState, SyncState.synced);
       expect(player.syncedAt, DateTime(2026, 1, 2));
+      expect(player.meta.isDeleted, isFalse);
       // Le champ nouveau est simplement absent : aucune donnée inventée.
       expect(player.birthDate, isNull);
       expect(player.age, isNull);
@@ -166,6 +169,11 @@ void main() {
       expect(read.phone, '0340000000');
       expect(read.createdAt, player.createdAt);
       expect(read.syncState, player.syncState);
+      // Les métadonnées traversent l'aller-retour binaire sans perte.
+      expect(read.meta.status, player.meta.status);
+      expect(read.meta.localUpdatedAt.toUtc(),
+          player.meta.localUpdatedAt.toUtc());
+      expect(read.meta.revision, player.meta.revision);
     });
 
     test('version inconnue : échec explicite plutôt que données corrompues',
