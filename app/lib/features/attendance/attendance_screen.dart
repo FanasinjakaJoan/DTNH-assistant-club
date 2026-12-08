@@ -6,6 +6,7 @@ import '../../core/utils/date_x.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/category_selector.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
 import '../../core/widgets/date_picker_sheet.dart';
 import '../../di/providers.dart';
 import '../../domain/entities/player.dart';
@@ -67,9 +68,10 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
           ],
         ),
         actions: [
-          SyncStatusChip(
-            pendingCount: counters.pending,
+          SyncStatusBadge(
+            pendingCount: counters.outstanding,
             errorCount: counters.error,
+            conflictCount: counters.conflicts,
             isOnline: syncState.isOnline,
             isSyncing: syncState.isSyncing,
             onTap: () => _openSyncScreen(context),

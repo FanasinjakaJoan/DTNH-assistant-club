@@ -4,13 +4,20 @@
 // items nommés) mais écrit dans PostgreSQL (Supabase).
 //
 // Actions :
-//   - `ping`   : test de vie + identité reconnue ;
+//   - `ping`   : test de vie + identité reconnue (et heure serveur, pour la
+//                détection de dérive d'horloge côté appareil) ;
 //   - `config` : renvoie la configuration du club (URL `/exec` et secret du
 //                webhook Google Sheets, ID de la feuille) au membre authentifié.
 //                C'est ce qui permet à l'utilisateur de **simplement se
 //                connecter avec Google** : plus aucune saisie dans l'app, et
 //                plus aucun secret Sheets dans le bundle public ;
-//   - `push`   : upsert idempotent du lot dans PostgreSQL.
+//   - `push`   : upsert idempotent du lot dans PostgreSQL (idempotence par UUID
+//                client, suppressions logiques par tombstone) ;
+//   - `pull`   : **delta descendant** depuis `since` / `cursor`, pagination
+//                stable `(updated_at, id)`, tombstones inclus. C'est ce qui
+//                rend l'application réellement bidirectionnelle : un pointage
+//                saisi sur un téléphone arrive sur les autres appareils du
+//                staff sans qu'ils aient à rouvrir l'application.
 //
 // Deux modes d'authentification, cumulables :
 //   1. **Session Google** (`Authorization: Bearer <jwt>`, standard, et/ou
@@ -76,6 +83,14 @@ interface SyncPayload {
   batchId?: string;
   sentAt?: string;
   items?: SyncItem[];
+  /** Borne basse du delta (ISO 8601 UTC). Absente = depuis l'origine. */
+  since?: string;
+  /** Curseur opaque renvoyé par la page précédente. */
+  cursor?: string;
+  /** Types demandés : `player`, `attendance`, `transaction`. */
+  entities?: string[];
+  /** Taille de page demandée (plafonnée à 1000). */
+  limit?: number;
 }
 
 function json(
@@ -339,6 +354,166 @@ export function buildClubConfig(input: ClubConfigInput): Record<string, unknown>
   };
 }
 
+/** Entités synchronisables exposées par le pull. */
+const PULL_ENTITIES = ["player", "attendance", "transaction"] as const;
+
+/** Identifiants de lots déjà traités, conservés en mémoire de l'instance. */
+const processedBatches = new Set<string>();
+const PROCESSED_BATCH_LIMIT = 500;
+
+/**
+ * Réponse idempotente pour un lot déjà traité.
+ *
+ * Scénario réel : le téléphone envoie un lot, le serveur l'écrit, la réponse se
+ * perd (tunnel, micro-coupure). Le client rejoue **le même** `batchId` ; sans
+ * cette mémoire, la requête serait retraitée (coût inutile, doublons de
+ * journal). Avec elle, le serveur répond immédiatement `ok` pour chaque item.
+ *
+ * ⚠️ Limite assumée : la mémoire est propre à l'instance Edge (elle survit à
+ * plusieurs requêtes, pas à un redéploiement). L'idempotence *forte* reste
+ * garantie par l'UUID client en clé primaire : rejouer un lot ne duplique
+ * jamais une ligne, même si ce cache est vide.
+ */
+export function idempotentReplay(
+  batchId: string | null,
+  items: SyncItem[],
+  serverTime: string,
+): Record<string, unknown> | null {
+  if (!batchId || !processedBatches.has(batchId)) return null;
+  return {
+    ok: true,
+    message: "Lot déjà traité (rejeu idempotent).",
+    serverTime,
+    replayed: true,
+    results: items.map((item) => ({
+      id: str(item.id) ?? "",
+      status: "duplicate",
+    })),
+  };
+}
+
+/** Mémorise un lot traité (borne la mémoire de l'instance). */
+export function rememberBatch(batchId: string | null): void {
+  if (!batchId) return;
+  processedBatches.add(batchId);
+  if (processedBatches.size > PROCESSED_BATCH_LIMIT) {
+    const oldest = processedBatches.values().next().value;
+    if (oldest !== undefined) processedBatches.delete(oldest);
+  }
+}
+
+/** `true` si le corps demande une suppression logique. */
+export function isDeleteItem(item: SyncItem): boolean {
+  return (item.operation ?? "upsert").toLowerCase() === "delete";
+}
+
+/**
+ * Colonnes envoyées pour une **suppression logique**.
+ *
+ * On ne supprime jamais physiquement une ligne côté serveur : l'historique du
+ * club (présences, finances) doit rester auditable, et un autre appareil doit
+ * pouvoir recevoir la suppression via le pull. Le `deleted_at` est le tombstone.
+ */
+export function softDeleteRow(entity: string): Record<string, unknown> | null {
+  const now = new Date().toISOString();
+  if (entity === "player") {
+    return { is_active: false, deleted_at: now };
+  }
+  if (entity === "attendance" || entity === "transaction") {
+    return { deleted_at: now };
+  }
+  return null;
+}
+
+/** Normalise les entités demandées par un client (liste blanche). */
+export function normalizePullEntities(entities: unknown): string[] {
+  const requested = Array.isArray(entities)
+    ? entities.map((value) => String(value ?? "").trim().toLowerCase())
+    : [];
+  const valid = PULL_ENTITIES.filter((entity) => requested.includes(entity));
+  return valid.length > 0 ? valid : [...PULL_ENTITIES];
+}
+
+/** Borne la taille de page demandée (1 … 1000). */
+export function clampPullLimit(limit: unknown): number {
+  const parsed = num(limit);
+  if (parsed === null) return 500;
+  return Math.max(1, Math.min(Math.trunc(parsed), 1000));
+}
+
+/** Construit le curseur opaque `updated_at|id` de la dernière ligne reçue. */
+export function buildCursor(
+  row: Record<string, unknown> | undefined,
+): string | null {
+  if (!row) return null;
+  const updatedAt = isoDate(row.out_updated_at);
+  const id = str(row.out_id);
+  if (!updatedAt || !id) return null;
+  return `${updatedAt}|${id}`;
+}
+
+/**
+ * Transforme les lignes de la RPC `dtnh_pull` en corps de réponse publique.
+ *
+ * Fonction **pure** : testable sans Supabase (voir `index_test.ts`).
+ */
+export function buildPullResponse(
+  rows: Record<string, unknown>[],
+  options: { limit: number; since: string; serverTime: string },
+): Record<string, unknown> {
+  const records: Record<string, Record<string, unknown>[]> = {};
+  for (const entity of PULL_ENTITIES) {
+    records[entity] = [];
+  }
+  for (const row of rows) {
+    const entity = str(row.out_entity);
+    if (!entity || !(entity in records)) continue;
+    const payload = row.out_payload;
+    if (payload === null || typeof payload !== "object") continue;
+    records[entity].push({
+      ...(payload as Record<string, unknown>),
+      // Métadonnées d'autorité : elles viennent du serveur, jamais du client.
+      updated_at: isoDate(row.out_updated_at),
+      revision: num(row.out_revision) ?? 0,
+      is_deleted: row.out_is_deleted === true,
+    });
+  }
+  const hasMore = rows.length >= options.limit;
+  return {
+    ok: true,
+    message: hasMore ? "Page suivante disponible." : "Delta appliqué.",
+    serverTime: options.serverTime,
+    since: options.since,
+    hasMore,
+    cursor: hasMore ? buildCursor(rows[rows.length - 1]) : null,
+    count: rows.length,
+    records,
+  };
+}
+
+/** Lit un delta via la RPC `dtnh_pull` (service_role uniquement). */
+async function readDelta(
+  payload: SyncPayload,
+): Promise<Record<string, unknown>[]> {
+  const limit = clampPullLimit(payload.limit);
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/dtnh_pull`, {
+    method: "POST",
+    headers: dbHeaders(),
+    body: JSON.stringify({
+      p_since: isoDate(payload.since),
+      p_cursor: str(payload.cursor),
+      p_entities: normalizePullEntities(payload.entities),
+      p_limit: limit,
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`pull: HTTP ${response.status} ${detail.slice(0, 300)}`);
+  }
+  const rows = await response.json();
+  return Array.isArray(rows) ? rows : [];
+}
+
 const handleRequest = async (request: Request): Promise<Response> => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
@@ -435,11 +610,49 @@ const handleRequest = async (request: Request): Promise<Response> => {
     );
   }
 
+  // --- Synchronisation descendante (delta) ---------------------------------
+  // Le client ne reçoit que ce qui a changé depuis son dernier pull. Les
+  // tombstones (`is_deleted: true`) sont inclus : une suppression doit se
+  // propager, sinon un appareil ferait « réapparaître » une ligne supprimée.
+  if (action === "pull") {
+    try {
+      const rows = await readDelta(payload);
+      return json(
+        buildPullResponse(rows, {
+          limit: clampPullLimit(payload.limit),
+          since: isoDate(payload.since) ?? "",
+          serverTime,
+        }),
+        200,
+        origin,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return json(
+        {
+          ok: false,
+          message: `Lecture du delta impossible : ${message}`,
+          retryable: true,
+          serverTime,
+        },
+        502,
+        origin,
+      );
+    }
+  }
+
   if (action !== "push") {
     return json({ ok: false, message: `Action inconnue : ${action}` }, 400);
   }
 
   const items = Array.isArray(payload.items) ? payload.items : [];
+
+  // Rejeu d'un lot déjà traité (réponse perdue puis nouvelle tentative) :
+  // on répond sans réécrire, avec le détail par item.
+  const replay = idempotentReplay(str(payload.batchId), items, serverTime);
+  if (replay) {
+    return json(replay, 200, origin);
+  }
   if (items.length === 0) {
     return json({ ok: false, message: "Aucun élément à synchroniser." }, 400);
   }
@@ -461,21 +674,54 @@ const handleRequest = async (request: Request): Promise<Response> => {
       continue;
     }
 
-    // Suppression logique : on archive le joueur (les autres entités ne sont
-    // jamais supprimées côté serveur, l'historique reste consultable).
-    if ((item.operation ?? "upsert").toLowerCase() === "delete") {
+    // Suppression logique : tombstone (`deleted_at`) sur la ligne existante,
+    // propagé aux autres appareils par le pull suivant. Les lignes ne sont
+    // jamais supprimées physiquement : l'historique du club reste auditable.
+    if (isDeleteItem(item)) {
+      const tombstone = softDeleteRow(entity);
+      if (!tombstone) {
+        results.push({ id, status: "error", error: `Entité inconnue : ${entity}` });
+        continue;
+      }
       if (entity === "player") {
         buckets.players.push({
           id,
           full_name: str(data.nom) ?? "Joueur archivé",
           category: str(data.categorie) ?? "NA",
           is_active: false,
+          deleted_at: tombstone.deleted_at,
           updated_at: new Date().toISOString(),
         });
-        results.push({ id, status: "ok" });
+      } else if (entity === "attendance") {
+        buckets.attendance.push({
+          id,
+          session_id: str(data.sessionId) ?? "archived",
+          session_date: dateOnly(data.date) ?? "1970-01-01",
+          recorded_at: new Date().toISOString(),
+          category: str(data.categorie) ?? "NA",
+          player_id: str(data.joueurId) ?? "unknown",
+          player_name: str(data.joueur) ?? "Inconnu",
+          status: str(data.statut) ?? "ABSENT",
+          author_id: userId ?? str(data.auteurId) ?? "unknown",
+          author_name: str(data.auteur) ?? "Inconnu",
+          updated_at: new Date().toISOString(),
+          deleted_at: tombstone.deleted_at,
+        });
       } else {
-        results.push({ id, status: "ok", note: "Suppression locale uniquement" });
+        buckets.transactions.push({
+          id,
+          date: dateOnly(data.date) ?? "1970-01-01",
+          flow: str(data.flux) ?? "OUT",
+          category: str(data.categorie) ?? "AUTRE_SORTIE",
+          amount: num(data.montant) ?? 0,
+          payment_method: str(data.modePaiement) ?? "ESPECES",
+          author_id: userId ?? str(data.auteurId) ?? "unknown",
+          author_name: str(data.auteur) ?? "Inconnu",
+          updated_at: new Date().toISOString(),
+          deleted_at: tombstone.deleted_at,
+        });
       }
+      results.push({ id, status: "ok" });
       continue;
     }
 
@@ -509,6 +755,8 @@ const handleRequest = async (request: Request): Promise<Response> => {
     await upsert("dtnh_players", buckets.players, "id");
     await upsert("dtnh_attendance", buckets.attendance, "id");
     await upsert("dtnh_transactions", buckets.transactions, "id");
+
+    rememberBatch(str(payload.batchId));
 
     await fetch(`${SUPABASE_URL}/rest/v1/dtnh_sync_log`, {
       method: "POST",

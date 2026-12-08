@@ -6,9 +6,11 @@ import 'package:http/http.dart' as http;
 
 import '../../core/config/app_config.dart';
 import '../../core/errors/app_exception.dart';
+import '../../domain/entities/sync_metadata.dart';
 import '../../domain/entities/sync_queue_item.dart';
 import '../auth/auth_token_source.dart';
 import 'network_error.dart' as net_error;
+import 'sync_transport_models.dart';
 
 /// Une entrée du lot envoyé au webhook.
 class SheetBatchEntry {
@@ -20,8 +22,12 @@ class SheetBatchEntry {
         'id': item.id,
         'entity': item.entityType.code,
         'sheet': item.entityType.sheetName,
-        'operation': item.operation.code,
+        // Un `patch` reste un `upsert` côté serveur (upsert partiel) : le
+        // protocole existant (Apps Script, Edge Function) ne change pas.
+        'operation': item.operation.wireCode,
         'data': item.payload,
+        if (item.idempotencyKey != null)
+          'idempotencyKey': item.idempotencyKey,
       };
 }
 
@@ -197,7 +203,13 @@ class AppsScriptClient {
       'items': entries.map((entry) => entry.toJson()).toList(),
     });
 
-    final json = await _postJson(uri, body);
+    // Clé d'idempotence du lot : rejouer un envoi après une coupure réseau
+    // (réponse perdue) ne doit produire ni doublon ni double comptage.
+    final json = await _postJson(
+      uri,
+      body,
+      extraHeaders: <String, String>{'X-Idempotency-Key': batchId},
+    );
     final response = SheetBatchResponse.fromJson(json);
 
     if (!response.ok && response.results.isEmpty) {
@@ -250,6 +262,129 @@ class AppsScriptClient {
   }
 
   /// Test de connectivité + validation du secret depuis l'écran Réglages.
+  /// Test de vie **authentifié** utilisé par le moniteur de connectivité.
+  ///
+  /// Différent d'un simple ping ICMP : il prouve que *notre* serveur répond à
+  /// *notre* session. C'est la seule mesure qui distingue « le Wi-Fi du gymnase
+  /// est connecté » de « la synchronisation peut réellement partir » (portail
+  /// captif, DNS menteur, panne de l'Edge Function).
+  Future<ServerPingResult> probe({
+    required String webhookUrl,
+    required String secret,
+    Duration? timeout,
+  }) async {
+    final stopwatch = Stopwatch()..start();
+    try {
+      final uri = Uri.tryParse(webhookUrl.trim());
+      if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+        return const ServerPingResult(
+          reachable: false,
+          error: 'URL de synchronisation invalide.',
+        );
+      }
+      final body = jsonEncode(<String, dynamic>{
+        'action': 'ping',
+        if (secret.trim().isNotEmpty) 'secret': secret.trim(),
+        'sentAt': DateTime.now().toUtc().toIso8601String(),
+      });
+      final json = await _postJson(uri, body);
+      stopwatch.stop();
+      final ok = json['ok'] == true;
+      return ServerPingResult(
+        reachable: ok,
+        message: json['message']?.toString(),
+        serverTime: DateTime.tryParse((json['serverTime'] ?? '').toString()),
+        identity: json['identity']?.toString(),
+        latency: stopwatch.elapsed,
+        error: ok ? null : (json['message']?.toString() ?? 'Serveur indisponible'),
+      );
+    } on AppException catch (error) {
+      stopwatch.stop();
+      return ServerPingResult(
+        reachable: false,
+        error: error.message,
+        latency: stopwatch.elapsed,
+      );
+    } catch (error) {
+      stopwatch.stop();
+      return ServerPingResult(
+        reachable: false,
+        error: error.toString(),
+        latency: stopwatch.elapsed,
+      );
+    }
+  }
+
+  /// Pull **delta** : récupère les enregistrements modifiés depuis [since].
+  ///
+  /// Protocole : `{ action: "pull", since, cursor, entities: [...] }`. Le
+  /// serveur répond `{ ok, serverTime, hasMore, records: { attendance: [...],
+  /// transaction: [...], player: [...] } }`.
+  ///
+  /// Les deux backends ne l'implémentent pas encore de la même façon : Apps
+  /// Script répond `ok:false` + `retryable:false` (« pull non supporté »), ce
+  /// que le moteur traduit par un pull ignoré — la synchronisation montante
+  /// reste pleinement fonctionnelle.
+  Future<PullPage> pull({
+    required String webhookUrl,
+    required String secret,
+    required DateTime? since,
+    String? cursor,
+    List<SyncEntityType> entities = SyncEntityType.values,
+    int limit = 500,
+  }) async {
+    final uri = Uri.tryParse(webhookUrl.trim());
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+      throw const SyncConfigurationException(
+        'URL de synchronisation invalide : pull impossible.',
+      );
+    }
+    final body = jsonEncode(<String, dynamic>{
+      'action': 'pull',
+      if (secret.trim().isNotEmpty) 'secret': secret.trim(),
+      'since': (since ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true))
+          .toUtc()
+          .toIso8601String(),
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      'entities': entities.map((entity) => entity.code).toList(),
+      'limit': limit,
+      'sentAt': DateTime.now().toUtc().toIso8601String(),
+    });
+    final json = await _postJson(uri, body);
+    if (json['ok'] != true) {
+      throw SyncTransportException(
+        (json['message'] ?? 'Pull refusé par le serveur.').toString(),
+        isRetryable: json['retryable'] == true,
+      );
+    }
+    return PullPage(
+      records: _parsePullRecords(json['records']),
+      serverTime: DateTime.tryParse((json['serverTime'] ?? '').toString()),
+      hasMore: json['hasMore'] == true,
+      cursor: json['cursor']?.toString(),
+      message: json['message']?.toString(),
+    );
+  }
+
+  Map<SyncEntityType, List<Map<String, dynamic>>> _parsePullRecords(
+    Object? raw,
+  ) {
+    final parsed = <SyncEntityType, List<Map<String, dynamic>>>{};
+    if (raw is! Map) return parsed;
+    for (final entry in raw.entries) {
+      final type = SyncEntityType.tryParse(entry.key?.toString());
+      if (type == null) continue;
+      final value = entry.value;
+      if (value is! List) continue;
+      final rows = <Map<String, dynamic>>[];
+      for (final row in value) {
+        if (row is Map) rows.add(Map<String, dynamic>.from(row));
+      }
+      parsed[type] = rows;
+    }
+    return parsed;
+  }
+
   Future<String> ping({
     required String webhookUrl,
     required String secret,
@@ -287,8 +422,11 @@ class AppsScriptClient {
   ///
   /// Sans session (mode hors-ligne), les en-têtes sont absents et le secret
   /// partagé assure seul l'authentification.
-  Future<Map<String, String>> _headers() async {
+  Future<Map<String, String>> _headers({
+    Map<String, String> extra = const <String, String>{},
+  }) async {
     final headers = <String, String>{
+      ...extra,
       // Sur le web, `application/json` sur un corps JSON déclenche un
       // préflight CORS (OPTIONS). Le web envoie donc le corps en `text/plain`
       // (« requête simple », pas de préflight) ; Apps Script lit
@@ -336,12 +474,16 @@ class AppsScriptClient {
     }
   }
 
-  Future<Map<String, dynamic>> _postJson(Uri uri, String body) async {
+  Future<Map<String, dynamic>> _postJson(
+    Uri uri,
+    String body, {
+    Map<String, String> extraHeaders = const <String, String>{},
+  }) async {
     try {
       final response = await _http
           .post(
             uri,
-            headers: await _headers(),
+            headers: await _headers(extra: extraHeaders),
             body: body,
           )
           .timeout(timeout);

@@ -7,8 +7,10 @@ import '../../core/utils/date_x.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/category_selector.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
 import '../../domain/entities/attendance_stats.dart';
 import '../../domain/enums/attendance_status.dart';
+import '../../domain/entities/sync_metadata.dart';
 import '../../domain/enums/sync_enums.dart';
 import '../../domain/enums/team_category.dart';
 import 'history_state.dart';
@@ -374,8 +376,17 @@ class _SessionTile extends StatelessWidget {
                   ],
                 ),
               ),
-              StatusPill.sync(
-                session.isFullySynced ? SyncState.synced : SyncState.pending,
+              SyncItemIndicator(
+                meta: session.isFullySynced
+                    ? SyncMeta(
+                        status: SyncStatus.synced,
+                        localUpdatedAt: session.lastRecordedAt,
+                      )
+                    : SyncMeta(
+                        status: SyncStatus.pendingCreate,
+                        localUpdatedAt: session.lastRecordedAt,
+                      ),
+                showWhenSynced: true,
               ),
             ],
           ),

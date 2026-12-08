@@ -12,9 +12,17 @@
  */
 import {
   buildClubConfig,
+  buildCursor,
+  buildPullResponse,
+  clampPullLimit,
+  idempotentReplay,
+  isDeleteItem,
   mapAttendance,
   mapPlayer,
   mapTransaction,
+  normalizePullEntities,
+  rememberBatch,
+  softDeleteRow,
 } from "./index.ts";
 import { assertEquals, assert, assertExists } from "./asserts.ts";
 
@@ -146,4 +154,153 @@ Deno.test("mapTransaction : montant et mois conservés", () => {
   );
   assertEquals(row?.amount, 50000);
   assertEquals(row?.period_month, "2026-11");
+});
+
+// ---------------------------------------------------------------------------
+//  Synchronisation descendante (delta pull) et robustesse du push
+// ---------------------------------------------------------------------------
+
+Deno.test("normalizePullEntities : liste blanche, jamais d'invention", () => {
+  assertEquals(normalizePullEntities(["player", "PLAYER", " Attendance "]), [
+    "player",
+    "attendance",
+  ]);
+  // Entité inconnue ignorée ; liste vide -> toutes les entités.
+  assertEquals(normalizePullEntities(["inconnue"]), [
+    "player",
+    "attendance",
+    "transaction",
+  ]);
+  assertEquals(normalizePullEntities(undefined), [
+    "player",
+    "attendance",
+    "transaction",
+  ]);
+});
+
+Deno.test("clampPullLimit : borné entre 1 et 1000, défaut 500", () => {
+  assertEquals(clampPullLimit(undefined), 500);
+  assertEquals(clampPullLimit(0), 1);
+  assertEquals(clampPullLimit(-40), 1);
+  assertEquals(clampPullLimit(5000), 1000);
+  assertEquals(clampPullLimit(120.9), 120);
+  assertEquals(clampPullLimit("250"), 250);
+});
+
+Deno.test("buildCursor : curseur composite stable", () => {
+  const row = {
+    out_id: "player-1",
+    out_updated_at: "2026-12-08T06:00:01.000Z",
+  };
+  assertEquals(buildCursor(row), "2026-12-08T06:00:01.000Z|player-1");
+  assertEquals(buildCursor(undefined), null);
+  assertEquals(buildCursor({ out_id: "x" }), null);
+});
+
+Deno.test("buildPullResponse : regroupe par entité et garde le tombstone", () => {
+  const body = buildPullResponse(
+    [
+      {
+        out_entity: "player",
+        out_id: "p1",
+        out_updated_at: "2026-12-08T06:00:01.000Z",
+        out_revision: 3,
+        out_is_deleted: false,
+        out_payload: { id: "p1", nom: "Rakoto" },
+      },
+      {
+        out_entity: "player",
+        out_id: "p2",
+        out_updated_at: "2026-12-08T06:00:02.000Z",
+        out_revision: 4,
+        out_is_deleted: true,
+        out_payload: { id: "p2", nom: "Supprimé" },
+      },
+    ],
+    {
+      limit: 500,
+      since: "2026-12-08T00:00:00.000Z",
+      serverTime: "2026-12-08T07:00:00.000Z",
+    },
+  );
+
+  assertEquals(body.ok, true);
+  assertEquals(body.hasMore, false);
+  assertEquals(body.count, 2);
+  const records = body.records as Record<string, Record<string, unknown>[]>;
+  assertEquals(records.player.length, 2);
+  assertEquals(records.player[1].is_deleted, true);
+  // Les métadonnées d'autorité viennent du serveur, pas du payload client.
+  assertEquals(records.player[1].revision, 4);
+  assertEquals(records.attendance.length, 0);
+});
+
+Deno.test("buildPullResponse : page pleine -> hasMore et curseur", () => {
+  const rows = [
+    {
+      out_entity: "attendance",
+      out_id: "a1",
+      out_updated_at: "2026-12-08T06:00:01.000Z",
+      out_revision: 1,
+      out_is_deleted: false,
+      out_payload: { id: "a1" },
+    },
+    {
+      out_entity: "attendance",
+      out_id: "a2",
+      out_updated_at: "2026-12-08T06:00:02.000Z",
+      out_revision: 1,
+      out_is_deleted: false,
+      out_payload: { id: "a2" },
+    },
+  ];
+  const body = buildPullResponse(rows, {
+    limit: 2,
+    since: "2026-12-08T00:00:00.000Z",
+    serverTime: "2026-12-08T07:00:00.000Z",
+  });
+  assertEquals(body.hasMore, true);
+  assertEquals(body.cursor, "2026-12-08T06:00:02.000Z|a2");
+});
+
+Deno.test("softDeleteRow : tombstone par entité, inconnue rejetée", () => {
+  const player = softDeleteRow("player");
+  assertExists(player);
+  assertEquals(player!.is_active, false);
+  assertExists(player!.deleted_at);
+
+  const attendance = softDeleteRow("attendance");
+  assertExists(attendance!.deleted_at);
+  assertEquals("is_active" in attendance!, false);
+
+  const transaction = softDeleteRow("transaction");
+  assertExists(transaction!.deleted_at);
+
+  assertEquals(softDeleteRow("inconnue"), null);
+});
+
+Deno.test("isDeleteItem : delete reconnu, upsert par défaut", () => {
+  assertEquals(isDeleteItem({ id: "x", operation: "delete" }), true);
+  assertEquals(isDeleteItem({ id: "x", operation: "DELETE" }), true);
+  assertEquals(isDeleteItem({ id: "x", operation: "upsert" }), false);
+  assertEquals(isDeleteItem({ id: "x" }), false);
+});
+
+Deno.test("idempotentReplay : rien avant mémorisation, duplicate après", () => {
+  const items = [{ id: "item-1" }, { id: "item-2" }];
+  // Lot inconnu : pas de rejeu (le premier envoi doit être traité).
+  assertEquals(idempotentReplay("batch-x", items, "2026-12-08T07:00:00Z"), null);
+
+  rememberBatch("batch-x");
+  const replay = idempotentReplay("batch-x", items, "2026-12-08T07:00:00Z");
+  assertExists(replay);
+  assertEquals(replay!.replayed, true);
+  const results = replay!.results as Record<string, unknown>[];
+  assertEquals(results.length, 2);
+  // L'id renvoyé est celui de l'item de file, celui que le client attend.
+  assertEquals(results[0].id, "item-1");
+  assertEquals(results[0].status, "duplicate");
+
+  // Sans `batchId`, jamais de rejeu (compatibilité anciens clients).
+  assertEquals(idempotentReplay(null, items, "2026-12-08T07:00:00Z"), null);
 });

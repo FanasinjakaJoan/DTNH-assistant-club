@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'auth_token_source.dart';
+
 import '../../core/config/app_config.dart';
 import '../../core/errors/app_exception.dart';
 
@@ -145,6 +147,41 @@ class AuthService {
     if (!isReady) return null;
     final user = _client.auth.currentUser;
     return user == null ? null : AuthUser.fromSupabaseUser(user);
+  }
+
+  /// JWT de la session courante (ou `null` hors-ligne / non connecté).
+  ///
+  /// Utilisé par la persistance de session : le jeton est conservé pour que
+  /// l'interface reste « connectée » après un redémarrage sans réseau. Il
+  /// n'est jamais utilisé pour contourner une vérification serveur.
+  Future<String?> sessionAccessToken() async {
+    if (!isReady) return null;
+    try {
+      final auth = _client.auth;
+      final session = auth.currentSession;
+      if (session == null) return null;
+      final tokens = AuthTokenSource();
+      if (tokens.isNearExpiry(session)) {
+        final refreshed = await auth.refreshSession();
+        return refreshed.session?.accessToken ?? session.accessToken;
+      }
+      return session.accessToken;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Date d'expiration du jeton de session (UTC), `null` si inconnue.
+  DateTime? sessionExpiresAt() {
+    if (!isReady) return null;
+    try {
+      final session = _client.auth.currentSession;
+      final expiresAt = session?.expiresAt;
+      if (expiresAt == null) return null;
+      return DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000, isUtc: true);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Flux des changements de session (connexion, déconnexion, rafraîchissement).

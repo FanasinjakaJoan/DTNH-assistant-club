@@ -16,4 +16,8 @@ abstract interface class PlayerRepository {
   Future<void> upsertAll(List<Player> players);
 
   Future<void> archive(String playerId);
+
+  /// Suppression **logique** (tombstone) : la fiche disparaît de l'interface,
+  /// la suppression part vers le serveur à la prochaine synchro.
+  Future<void> delete(String playerId);
 }

@@ -31,3 +31,24 @@ class DtnhApp extends ConsumerWidget {
     );
   }
 }
+
+/// Branche la persistance de session et **active le mode hors-ligne**.
+///
+/// Ce widget ne dessine rien : il installe la session persistée dans le graphe
+/// de providers (`sessionStoreProvider`) **avant** le premier `SyncController`.
+/// Sans cela, le planificateur ne pourrait pas rafraîchir un jeton expiré au
+/// retour du réseau, et l'utilisateur serait déconnecté après un redémarrage
+/// sans connexion.
+class SessionScope extends ConsumerWidget {
+  const SessionScope({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // La lecture du store déclenche la relecture de la session persistée ;
+    // l'hydratation elle-même est faite par `authSessionProvider`.
+    ref.watch(authSessionProvider);
+    return child;
+  }
+}

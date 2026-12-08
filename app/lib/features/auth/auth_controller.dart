@@ -5,7 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/errors/app_exception.dart';
 import '../../data/auth/auth_service.dart';
+import '../../di/providers.dart';
 import '../../domain/entities/app_settings.dart';
+import '../../domain/sync/auth_session_store.dart';
 import '../settings/settings_controller.dart';
 
 /// État d'authentification exposé à l'interface.
@@ -55,6 +57,40 @@ final authServiceProvider = Provider<AuthService>((ref) => AuthService.instance)
 final authControllerProvider =
     NotifierProvider<AuthController, AuthState>(AuthController.new);
 
+/// Aucune session persistée quand le stockage n'est pas encore branché
+/// (`bootstrap` surcharge ce provider avec la box Hive de l'application).
+final sessionStoreProvider = Provider<AuthSessionStore?>((ref) => null);
+
+/// Session d'authentification **persistée** (offline-first).
+///
+/// Le JWT d'accès vit une heure : au-delà, l'application ne peut plus prouver
+/// l'identité au serveur. Le staff travaille souvent plusieurs jours sans
+/// réseau (salle, gymnase, déplacement) : on conserve donc l'identité, les
+/// **rôles** et les permissions localement, et on affiche « connecté
+/// (hors-ligne) » plutôt que de déconnecter brutalement.
+///
+/// Le rafraîchissement du jeton est tenté **dès que le serveur redevient
+/// joignable**, avant la synchro (voir `SyncScheduler`).
+///
+/// Session persistée, relue au démarrage. `null` tant qu'aucune session n'a
+/// été enregistrée sur cet appareil.
+final authSessionProvider = Provider<AuthSessionSnapshot?>((ref) {
+  final store = ref.watch(sessionStoreProvider);
+  final user = ref.watch(authControllerProvider).user;
+  final cached = store?.read();
+  if (user == null) return cached;
+  if (cached != null && cached.userId == user.id) return cached;
+  return AuthSessionSnapshot(
+    userId: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    avatarUrl: user.avatarUrl,
+    provider: user.provider,
+    roles: const <String>[],
+    cachedAt: DateTime.now().toUtc(),
+  );
+});
+
 /// Orchestre la session Google et **alimente le mode local** de l'application.
 ///
 /// Le reste de l'application ne dépend pas de Supabase : à la connexion, le
@@ -93,7 +129,12 @@ class AuthController extends Notifier<AuthState> {
           isLoading: false,
           clearError: true,
         );
-        if (user != null) unawaited(_applyAuthor(user));
+        if (user != null) {
+          unawaited(_applyAuthor(user));
+          unawaited(_persistSession(user));
+        } else {
+          unawaited(_clearPersistedSession());
+        }
       },
       onError: (Object error) {
         debugPrint('Auth stream indisponible : $error');
@@ -157,6 +198,42 @@ class AuthController extends Notifier<AuthState> {
 
   void clearError() {
     if (state.hasError) state = state.copyWith(clearError: true);
+  }
+
+  /// Enregistre la session pour un redémarrage **hors-ligne**.
+  ///
+  /// Les rôles restent ceux du dernier accès authentifié : sans réseau, on ne
+  /// peut pas les revérifier, et les inventer serait pire que de réutiliser un
+  /// cache signé par le serveur à la dernière connexion.
+  Future<void> _persistSession(AuthUser user) async {
+    final store = ref.read(sessionStoreProvider);
+    if (store == null) return;
+    final previous = store.read();
+    final now = DateTime.now().toUtc();
+    final token = await _service.sessionAccessToken();
+    final expiry = _service.sessionExpiresAt();
+    await store.write(
+      AuthSessionSnapshot(
+        userId: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
+        provider: user.provider,
+        roles: previous?.userId == user.id ? previous!.roles : const <String>[],
+        permissions: previous?.userId == user.id
+            ? previous!.permissions
+            : const <String>[],
+        accessToken: token ?? previous?.accessToken,
+        accessTokenExpiresAt: expiry ?? previous?.accessTokenExpiresAt,
+        refreshToken: previous?.refreshToken,
+        cachedAt: now,
+      ),
+    );
+  }
+
+  Future<void> _clearPersistedSession() async {
+    final store = ref.read(sessionStoreProvider);
+    await store?.clear();
   }
 
   /// Reporte le nom Google comme auteur du pointage (sans écraser un nom déjà

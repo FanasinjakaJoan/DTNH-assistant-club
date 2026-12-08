@@ -12,14 +12,23 @@ import 'adapter_utils.dart';
 ///
 /// Ordre de lecture/écriture strictement identique — c'est le seul invariant
 /// à respecter lors d'une évolution du schéma (en incrémentant la version).
+///
+/// Historique : **v1** = champs d'origine (statut `PENDING`/`SYNCED`/`ERROR`) ;
+/// **v2** = bloc [SyncMeta] (`sync_status`, horodatages UTC, tombstone,
+/// révision) en fin d'enregistrement. La v1 reste lisible et migre à la volée.
 class AttendanceEntryAdapter extends TypeAdapter<AttendanceEntry> {
   @override
   final int typeId = HiveTypeIds.attendanceEntry;
+
+  /// Version écrite pour les nouveaux enregistrements.
+  static const int currentVersion = 2;
 
   @override
   AttendanceEntry read(BinaryReader reader) {
     final version = reader.readByte();
     switch (version) {
+      case 2:
+        return _readV2(reader);
       case 1:
         final id = reader.readString();
         final sessionId = reader.readString();
@@ -49,9 +58,12 @@ class AttendanceEntryAdapter extends TypeAdapter<AttendanceEntry> {
           authorId: authorId,
           authorName: authorName,
           note: note,
-          syncState: syncState,
-          syncedAt: syncedAt,
           updatedAt: updatedAt,
+          meta: SyncMeta.legacy(
+            statusCode: syncState.code,
+            syncedAt: syncedAt,
+            updatedAt: updatedAt,
+          ),
         );
       default:
         throw HiveError(
@@ -60,9 +72,43 @@ class AttendanceEntryAdapter extends TypeAdapter<AttendanceEntry> {
     }
   }
 
+  /// v2 : champs v1 puis bloc de métadonnées.
+  AttendanceEntry _readV2(BinaryReader reader) {
+    final id = reader.readString();
+    final sessionId = reader.readString();
+    final sessionDate = readDate(reader);
+    final recordedAt = readDate(reader);
+    final category = TeamCategory.fromCode(reader.readString());
+    final playerId = reader.readString();
+    final playerName = reader.readString();
+    final jerseyNumber = readNullableInt(reader);
+    final status = AttendanceStatus.fromCode(reader.readString());
+    final authorId = reader.readString();
+    final authorName = reader.readString();
+    final note = readNullableString(reader);
+    final updatedAt = readDate(reader);
+    final meta = readMeta(reader);
+    return AttendanceEntry(
+      id: id,
+      sessionId: sessionId,
+      sessionDate: sessionDate,
+      recordedAt: recordedAt,
+      category: category,
+      playerId: playerId,
+      playerName: playerName,
+      jerseyNumber: jerseyNumber,
+      status: status,
+      authorId: authorId,
+      authorName: authorName,
+      note: note,
+      updatedAt: updatedAt,
+      meta: meta,
+    );
+  }
+
   @override
   void write(BinaryWriter writer, AttendanceEntry obj) {
-    writer.writeByte(kAdapterVersion);
+    writer.writeByte(currentVersion);
     writer.writeString(obj.id);
     writer.writeString(obj.sessionId);
     writeDate(writer, obj.sessionDate);
@@ -75,8 +121,7 @@ class AttendanceEntryAdapter extends TypeAdapter<AttendanceEntry> {
     writer.writeString(obj.authorId);
     writer.writeString(obj.authorName);
     writeNullableString(writer, obj.note);
-    writer.writeString(obj.syncState.code);
-    writeNullableDate(writer, obj.syncedAt);
     writeDate(writer, obj.updatedAt);
+    writeMeta(writer, obj.meta);
   }
 }

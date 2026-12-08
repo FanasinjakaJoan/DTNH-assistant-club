@@ -1,14 +1,15 @@
 import '../../core/utils/date_x.dart';
 import '../enums/sync_enums.dart';
 import '../enums/transaction_enums.dart';
+import 'sync_metadata.dart';
 
 /// Mouvement financier du club (entrée ou sortie).
 ///
 /// Le montant est stocké en **Ariary entiers** (`int`) : l'ariary n'a pas de
 /// sous-unité en usage courant, et l'entier supprime tout risque d'erreur
 /// d'arrondi flottant dans les totaux.
-class FinancialTransaction {
-  const FinancialTransaction({
+class FinancialTransaction implements SyncAware {
+  FinancialTransaction({
     required this.id,
     required this.date,
     required this.flow,
@@ -24,9 +25,10 @@ class FinancialTransaction {
     this.staffName,
     this.eventName,
     this.periodMonth,
-    this.syncState = SyncState.pending,
-    this.syncedAt,
-  });
+    SyncMeta? meta,
+    DateTime? syncedAt,
+  }) : meta = (meta ?? SyncMeta.pendingCreate(updatedAt))
+            .copyWith(serverUpdatedAt: syncedAt);
 
   /// UUID v4 — clé primaire locale et clé d'idempotence côté Sheet.
   final String id;
@@ -61,10 +63,28 @@ class FinancialTransaction {
   final String authorName;
 
   final DateTime createdAt;
+
+  /// Date de dernière écriture locale (compatibilité ascendante).
   final DateTime updatedAt;
 
-  final SyncState syncState;
-  final DateTime? syncedAt;
+  /// Métadonnées de synchronisation (statut, horodatages UTC, tombstone).
+  @override
+  final SyncMeta meta;
+
+  /// Statut d'affichage dérivé des métadonnées.
+  SyncState get syncState => SyncState.fromStatus(meta.status);
+
+  /// Dernière confirmation serveur, `null` si jamais synchronisé.
+  DateTime? get syncedAt => meta.serverUpdatedAt;
+
+  /// Suppression logique (tombstone) : la ligne reste en base pour la synchro.
+  bool get isDeleted => meta.isDeleted;
+
+  /// Une écriture attend encore son envoi.
+  bool get hasPendingSync => meta.hasPendingWork;
+
+  @override
+  FinancialTransaction withMeta(SyncMeta meta) => copyWith(meta: meta);
 
   /// Montant signé : positif pour une entrée, négatif pour une sortie.
   int get signedAmount => amount * flow.sign;
@@ -91,10 +111,9 @@ class FinancialTransaction {
     String? authorName,
     DateTime? createdAt,
     DateTime? updatedAt,
-    SyncState? syncState,
-    DateTime? syncedAt,
-    bool clearSyncedAt = false,
+    SyncMeta? meta,
   }) {
+    final updated = updatedAt ?? this.updatedAt;
     return FinancialTransaction(
       id: id ?? this.id,
       date: date ?? this.date,
@@ -110,9 +129,8 @@ class FinancialTransaction {
       authorId: authorId ?? this.authorId,
       authorName: authorName ?? this.authorName,
       createdAt: createdAt ?? this.createdAt,
-      updatedAt: updatedAt ?? this.updatedAt,
-      syncState: syncState ?? this.syncState,
-      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
+      updatedAt: updated,
+      meta: meta ?? this.meta,
     );
   }
 

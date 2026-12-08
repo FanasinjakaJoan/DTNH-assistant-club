@@ -73,22 +73,22 @@ const SCHEMAS = {
   'Présences': {
     columns: [
       'ID', 'Date', 'Catégorie', 'Joueur', 'Statut', 'Auteur', 'SyncTimestamp',
-      'Heure', 'JoueurID', 'SessionID', 'Numéro', 'Note',
+      'Heure', 'JoueurID', 'SessionID', 'Numéro', 'Note', 'Supprimé',
     ],
     fields: [
       'id', 'date', 'categorie', 'joueur', 'statut', 'auteur', null,
-      'heure', 'joueurId', 'sessionId', 'numero', 'note',
+      'heure', 'joueurId', 'sessionId', 'numero', 'note', 'supprime',
     ],
   },
   'Transactions': {
     columns: [
       'ID', 'Date', 'Flux', 'Catégorie', 'Montant', 'Détails', 'Auteur',
       'SyncTimestamp', 'Mode de paiement', 'Joueur', 'Staff', 'Événement',
-      'Mois',
+      'Mois', 'Supprimé',
     ],
     fields: [
       'id', 'date', 'flux', 'categorie', 'montant', 'details', 'auteur',
-      null, 'modePaiement', 'joueur', 'staff', 'evenement', 'mois',
+      null, 'modePaiement', 'joueur', 'staff', 'evenement', 'mois', 'supprime',
     ],
   },
   'Joueurs': {
@@ -361,7 +361,22 @@ function doPost(e) {
         const operation = String(item.operation || 'upsert').toLowerCase();
 
         if (operation === 'delete') {
-          state.deletes.push(id);
+          // Suppression **logique** : la ligne reste dans le Sheet (historique
+          // auditable) et la colonne « Supprimé » porte le tombstone. Les
+          // autres appareils la voient dans l'export et savent qu'elle est
+          // retirée de l'application.
+          const tombstone = Object.assign({}, item.data || {});
+          tombstone.id = id;
+          tombstone.supprime = 'oui';
+          tombstone.syncTimestamp = receivedAt.toISOString();
+          const updatedRow = buildRow_(state.schema, tombstone, receivedAt);
+          const targetRow = state.index[id];
+          if (targetRow) {
+            state.updates.push({ row: targetRow, values: updatedRow });
+          } else {
+            state.appends.push(updatedRow);
+            state.index[id] = -1 * state.appends.length;
+          }
           results.push({ id: id, sheet: sheetName, status: 'ok' });
           continue;
         }

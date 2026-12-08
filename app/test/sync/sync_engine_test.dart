@@ -378,6 +378,19 @@ void main() {
       expect(report.failed, 1);
       expect((await queue.counters()).error, 1);
       expect(settings.lastError, isNotNull);
+
+      // Aucune perte : la donnée reste en base, seulement non confirmée.
+      final entries = await attendance.entriesForSession(
+        category: TeamCategory.u16,
+        date: DateTime(2026, 11, 5),
+      );
+      expect(entries.single.meta.isDeleted, isFalse);
+      expect(entries.single.meta.hasPendingWork, isTrue);
+      expect(entries.single.meta.serverUpdatedAt, isNull);
+
+      // Backoff programmé : l'item n'est pas immédiatement rejoué.
+      final pending = await queue.pendingBatch(limit: 10);
+      expect(pending, isEmpty);
     });
 
     test('un item en erreur peut être réessayé après réinitialisation',

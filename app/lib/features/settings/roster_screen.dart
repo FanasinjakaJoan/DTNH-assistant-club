@@ -7,6 +7,7 @@ import '../../core/utils/date_x.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/category_selector.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../../core/widgets/sync_status_widgets.dart';
 import '../../core/widgets/date_picker_sheet.dart';
 import '../../di/providers.dart';
 import '../../domain/entities/player.dart';
@@ -128,7 +129,7 @@ class RosterScreen extends ConsumerWidget {
                   ],
                 ),
               ),
-              StatusPill.sync(player.syncState),
+              SyncItemIndicator(meta: player.meta),
               IconButton(
                 tooltip: 'Archiver',
                 iconSize: 18,
